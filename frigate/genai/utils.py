@@ -14,8 +14,14 @@ def to_jpeg(img_bytes: bytes) -> bytes | None:
     """Convert image bytes to JPEG.
 
     Some provider image decoders (e.g. llama.cpp's STB) do not support WebP,
-    which is the format Frigate stores thumbnails in.
+    which is the format Frigate stores thumbnails in.  When the input is
+    already a JPEG (identified by the ``\\xff\\xd8\\xff`` magic bytes) it is
+    returned as-is to avoid a wasteful decode→encode cycle.
     """
+    # Fast path: already a JPEG.
+    if len(img_bytes) >= 3 and img_bytes[0:3] == b"\xff\xd8\xff":
+        return img_bytes
+
     try:
         img = Image.open(io.BytesIO(img_bytes))
         if img.mode != "RGB":

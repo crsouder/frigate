@@ -19,7 +19,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+from httpx import TimeoutException
 import requests
 
 from frigate.config import GenAIConfig, GenAIProviderEnum
@@ -1588,6 +1588,13 @@ class TestOpenAIEmbeddings(unittest.TestCase):
             base_url="http://litellm:4000/v1",
             **cfg_overrides,
         )
+
+    def _streaming_client(self, create):
+        """Build a client whose async completions call is ``create``."""
+        client = self._client()
+        async_client = _FakeAsyncOpenAI(create)
+        client._init_async_provider = MagicMock(return_value=async_client)
+        return client, async_client
 
     # --- _NON_CLIENT_OPTIONS filtering ---
 

@@ -355,16 +355,20 @@ class OpenAIClient(GenAIClient):
             logger.warning("Embeddings request failed: %s", e)
             return []
 
-        ordered = sorted(response.data, key=lambda item: item.index)
-        if len(ordered) != len(inputs):
-            logger.error(
-                "Expected %d embeddings from %s, got %d",
-                len(inputs),
-                self.genai_config.model,
-                len(ordered),
-            )
+        try:
+            ordered = sorted(response.data, key=lambda item: item.index)
+            if len(ordered) != len(inputs):
+                logger.error(
+                    "Expected %d embeddings from %s, got %d",
+                    len(inputs),
+                    self.genai_config.model,
+                    len(ordered),
+                )
+                return []
+            return [np.array(item.embedding, dtype=np.float32) for item in ordered]
+        except Exception as e:
+            logger.warning("Failed to process embeddings response: %s", e)
             return []
-        return [np.array(item.embedding, dtype=np.float32) for item in ordered]
 
     def chat_with_tools(
         self,
@@ -402,13 +406,12 @@ class OpenAIClient(GenAIClient):
                 if openai_tool_choice is not None:
                     request_params["tool_choice"] = openai_tool_choice
 
-            if isinstance(self.genai_config.provider_options, dict):
-                provider_opts = {
-                    k: v
-                    for k, v in self.genai_config.provider_options.items()
-                    if k not in _NON_CLIENT_OPTIONS
-                }
-                request_params.update(provider_opts)
+            provider_opts = {
+                k: v
+                for k, v in self.genai_config.provider_options.items()
+                if k not in _NON_CLIENT_OPTIONS
+            }
+            request_params.update(provider_opts)
 
             result = self.provider.chat.completions.create(**request_params)
 
@@ -525,13 +528,12 @@ class OpenAIClient(GenAIClient):
                 if openai_tool_choice is not None:
                     request_params["tool_choice"] = openai_tool_choice
 
-            if isinstance(self.genai_config.provider_options, dict):
-                provider_opts = {
-                    k: v
-                    for k, v in self.genai_config.provider_options.items()
-                    if k not in _NON_CLIENT_OPTIONS
-                }
-                request_params.update(provider_opts)
+            provider_opts = {
+                k: v
+                for k, v in self.genai_config.provider_options.items()
+                if k not in _NON_CLIENT_OPTIONS
+            }
+            request_params.update(provider_opts)
 
             # Use streaming API
             content_parts: list[str] = []
