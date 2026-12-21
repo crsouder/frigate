@@ -1574,5 +1574,327 @@ class TestBaseClientTranscribe(unittest.TestCase):
         self.assertIsNone(client.transcribe(WAV_BYTES, language="en"))
 
 
+# ---------------------------------------------------------------------------
+# OpenAI Embeddings — 21 unit tests
+# ---------------------------------------------------------------------------
+class TestOpenAIEmbeddings(unittest.TestCase):
+    """OpenAI-compatible multimodal embeddings via provider_options.opt-in."""
+
+    def _client(self, **cfg_overrides):
+        return _make_client(
+            "openai",
+            model="gemini/gemini-embedding-2",
+            api_key="k",
+            base_url="http://litellm:4000/v1",
+            **cfg_overrides,
+        )
+
+    # --- _NON_CLIENT_OPTIONS filtering ---
+
+    def test_client_options_excludes_embedding_options(self):
+        client = self._client(
+            provider_options={
+                "multimodal_embeddings": True,
+                "dimensions": 768,
+                "context_size": 32768,
+            }
+        )
+        opts = client._client_options()
+        self.assertNotIn("multimodal_embeddings", opts)
+        self.assertNotIn("dimensions", opts)
+        self.assertNotIn("context_size", opts)
+
+    def test_chat_with_tools_excludes_embedding_options(self):
+        client = self._client(
+            provider_options={
+                "multimodal_embeddings": True,
+                "dimensions": 768,
+            }
+        )
+        client.provider = MagicMock()
+        client.provider.chat.completions.create = MagicMock(
+            return_value=SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content="ok"),
+                        finish_reason="stop",
+                    )
+                ]
+            )
+        )
+        client.chat_with_tools(SIMPLE_MESSAGES)
+        call_kwargs = client.provider.chat.completions.create.call_args.kwargs
+        self.assertNotIn("multimodal_embeddings", call_kwargs)
+        self.assertNotIn("dimensions", call_kwargs)
+
+    def test_chat_with_tools_stream_excludes_embedding_options(self):
+        client = self._client(
+            provider_options={
+                "multimodal_embeddings": True,
+                "dimensions": 768,
+            }
+        )
+        chunks = [_openai_chunk(content="ok", finish_reason="stop")]
+        fake_create = AsyncMock(return_value=_FakeAsyncOpenAIStream(chunks))
+        client, _ = self._streaming_client(fake_create)
+        _collect(client, SIMPLE_MESSAGES)
+        call_kwargs = fake_create.call_args.kwargs
+        self.assertNotIn("multimodal_embeddings", call_kwargs)
+        self.assertNotIn("dimensions", call_kwargs)
+
+    # --- supports_embeddings gating ---
+
+    def test_supports_embeddings_default_false(self):
+        client = self._client()
+        self.assertFalse(client.supports_embeddings)
+
+    def test_supports_embeddings_opt_in_true(self):
+        client = self._client(provider_options={"multimodal_embeddings": True})
+        self.assertTrue(client.supports_embeddings)
+
+    def test_supports_embeddings_azure_always_false(self):
+        from openai import AzureOpenAI
+
+        client = _make_client(
+            "azure_openai",
+            model="embed-deployment",
+            api_key="k",
+            base_url="https://example.openai.azure.com/?api-version=2024-06-01",
+            provider_options={"multimodal_embeddings": True},
+        )
+        self.assertIsInstance(client.provider, AzureOpenAI)
+        self.assertFalse(client.supports_embeddings)
+
+    def test_embed_azure_blocked_at_runtime(self):
+        client = _make_client(
+            "azure_openai",
+            model="embed-deployment",
+            api_key="k",
+            base_url="https://example.openai.azure.com/?api-version=2024-06-01",
+            provider_options={"multimodal_embeddings": True},
+        )
+        result = client.embed(texts=["test"])
+        self.assertEqual(result, [])
+
+    # --- embed() preconditions ---
+
+    def test_embed_no_provider(self):
+        client = self._client(provider_options={"multimodal_embeddings": True})
+        client.provider = None
+        self.assertEqual(client.embed(texts=["test"]), [])
+
+    def test_embed_blocked_without_opt_in(self):
+        client = self._client()
+        with self.assertLogs(client.__class__.__module__, level="WARNING") as cm:
+            result = client.embed(texts=["test"])
+        self.assertEqual(result, [])
+        self.assertTrue(any("embeddings require" in log for log in cm.output))
+
+    def test_embed_blocked_without_base_url_or_env(self):
+        client = _make_client(
+            "openai",
+            model="m",
+            api_key="k",
+            provider_options={"multimodal_embeddings": True},
+        )
+        with self.assertLogs(client.__class__.__module__, level="WARNING") as cm:
+            result = client.embed(texts=["test"])
+        self.assertEqual(result, [])
+        self.assertTrue(any("embeddings require" in log for log in cm.output))
+
+    def test_embed_blocked_for_api_openai_com(self):
+        for url in ("https://api.openai.com/v1", "http://api.openai.com/v1"):
+            with self.subTest(url):
+                client = _make_client(
+                    "openai",
+                    model="m",
+                    api_key="k",
+                    base_url=url,
+                    provider_options={"multimodal_embeddings": True},
+                )
+                with self.assertLogs(client.__class__.__module__, level="WARNING"):
+                    self.assertEqual(client.embed(texts=["test"]), [])
+
+    def test_embed_allows_openai_base_url_env(self):
+        import os
+
+        client = _make_client(
+            "openai",
+            model="m",
+            api_key="k",
+            provider_options={"multimodal_embeddings": True},
+        )
+        client.genai_config.base_url = None
+        with patch.dict(os.environ, {"OPENAI_BASE_URL": "http://litellm:4000"}):
+            mock_response = MagicMock()
+            mock_response.data = [SimpleNamespace(index=0, embedding=[0.1] * 768)]
+            client.provider = MagicMock()
+            client.provider.embeddings.create.return_value = mock_response
+            result = client.embed(texts=["test"])
+        self.assertEqual(len(result), 1)
+
+    def test_embed_blocked_for_openai_base_url_env(self):
+        import os
+
+        client = _make_client(
+            "openai",
+            model="m",
+            api_key="k",
+            provider_options={"multimodal_embeddings": True},
+        )
+        client.genai_config.base_url = None
+        with patch.dict(os.environ, {"OPENAI_BASE_URL": "https://api.openai.com/v1"}):
+            with self.assertLogs(client.__class__.__module__, level="WARNING"):
+                result = client.embed(texts=["test"])
+        self.assertEqual(result, [])
+
+    # --- embed() input handling ---
+
+    def test_embed_empty_inputs(self):
+        client = self._client(provider_options={"multimodal_embeddings": True})
+        mock_response = MagicMock()
+        client.provider = MagicMock()
+        client.provider.embeddings.create.return_value = mock_response
+        result = client.embed(texts=[], images=[])
+        self.assertEqual(result, [])
+        client.provider.embeddings.create.assert_not_called()
+
+    def test_embed_text_only_success(self):
+        client = self._client(provider_options={"multimodal_embeddings": True})
+        mock_response = MagicMock()
+        mock_response.data = [SimpleNamespace(index=0, embedding=[0.1] * 768)]
+        client.provider = MagicMock()
+        client.provider.embeddings.create.return_value = mock_response
+
+        result = client.embed(texts=["a person"])
+
+        kwargs = client.provider.embeddings.create.call_args.kwargs
+        self.assertEqual(kwargs["input"], ["a person"])
+        self.assertEqual(kwargs["encoding_format"], "float")
+        self.assertEqual(kwargs["timeout"], float(client.timeout))
+        self.assertEqual(len(result), 1)
+
+    def test_embed_image_only_success(self):
+        client = self._client(provider_options={"multimodal_embeddings": True})
+        mock_response = MagicMock()
+        mock_response.data = [SimpleNamespace(index=0, embedding=[0.2] * 768)]
+        client.provider = MagicMock()
+        client.provider.embeddings.create.return_value = mock_response
+
+        # Generate a valid tiny JPEG using PIL (not just markers)
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (128, 128, 128)).save(buf, format="JPEG", quality=85)
+        jpeg_bytes = buf.getvalue()
+        result = client.embed(images=[jpeg_bytes])
+
+        kwargs = client.provider.embeddings.create.call_args.kwargs
+        self.assertEqual(len(kwargs["input"]), 1)
+        self.assertTrue(kwargs["input"][0].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(len(result), 1)
+
+    def test_embed_mixed_text_and_image(self):
+        client = self._client(provider_options={"multimodal_embeddings": True})
+        mock_response = MagicMock()
+        mock_response.data = [
+            SimpleNamespace(index=0, embedding=[0.1] * 768),
+            SimpleNamespace(index=1, embedding=[0.2] * 768),
+        ]
+        client.provider = MagicMock()
+        client.provider.embeddings.create.return_value = mock_response
+
+        # Generate a valid tiny JPEG using PIL
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (128, 128, 128)).save(buf, format="JPEG", quality=85)
+        jpeg_bytes = buf.getvalue()
+        result = client.embed(texts=["a"], images=[jpeg_bytes])
+
+        kwargs = client.provider.embeddings.create.call_args.kwargs
+        self.assertEqual(len(kwargs["input"]), 2)
+        self.assertEqual(len(result), 2)
+
+    # --- embed() dimensions pass-through ---
+
+    def test_embed_dimensions_pass_through(self):
+        client = self._client(
+            provider_options={"multimodal_embeddings": True, "dimensions": 512}
+        )
+        mock_response = MagicMock()
+        mock_response.data = [SimpleNamespace(index=0, embedding=[0.1] * 768)]
+        client.provider = MagicMock()
+        client.provider.embeddings.create.return_value = mock_response
+
+        client.embed(texts=["test"])
+
+        kwargs = client.provider.embeddings.create.call_args.kwargs
+        self.assertEqual(kwargs["dimensions"], 512)
+
+    def test_embed_dimensions_type_coercion(self):
+        client = self._client(
+            provider_options={"multimodal_embeddings": True, "dimensions": "256"}
+        )
+        mock_response = MagicMock()
+        mock_response.data = [SimpleNamespace(index=0, embedding=[0.1] * 768)]
+        client.provider = MagicMock()
+        client.provider.embeddings.create.return_value = mock_response
+
+        client.embed(texts=["test"])
+
+        kwargs = client.provider.embeddings.create.call_args.kwargs
+        self.assertEqual(kwargs["dimensions"], 256)
+
+    def test_embed_to_jpeg_none_aborts_batch(self):
+        client = self._client(provider_options={"multimodal_embeddings": True})
+        mock_response = MagicMock()
+        client.provider = MagicMock()
+        client.provider.embeddings.create.return_value = mock_response
+
+        with patch("frigate.genai.plugins.openai.to_jpeg", return_value=None):
+            result = client.embed(images=[b"corrupt"])
+
+        self.assertEqual(result, [])
+        client.provider.embeddings.create.assert_not_called()
+
+    def test_embed_out_of_order_index_mismatch_and_errors(self):
+        client = self._client(provider_options={"multimodal_embeddings": True})
+
+        # Out-of-order response sorted by index
+        mock_response = MagicMock()
+        mock_response.data = [
+            SimpleNamespace(index=1, embedding=[0.2] * 768),
+            SimpleNamespace(index=0, embedding=[0.1] * 768),
+        ]
+        client.provider = MagicMock()
+        client.provider.embeddings.create.return_value = mock_response
+        result = client.embed(texts=["a", "b"])
+        self.assertEqual(len(result), 2)
+        self.assertAlmostEqual(float(result[0][0]), 0.1, places=5)
+        self.assertAlmostEqual(float(result[1][0]), 0.2, places=5)
+
+        # Count mismatch
+        mock_response.data = [SimpleNamespace(index=0, embedding=[0.1] * 768)]
+        with self.assertLogs(client.__class__.__module__, level="ERROR"):
+            result = client.embed(texts=["a", "b"])
+        self.assertEqual(result, [])
+
+        # TimeoutException
+        client.provider.embeddings.create.side_effect = TimeoutException("timeout")
+        result = client.embed(texts=["a"])
+        self.assertEqual(result, [])
+        client.provider.embeddings.create.side_effect = None
+
+        # Generic exception
+        client.provider.embeddings.create.side_effect = RuntimeError("boom")
+        result = client.embed(texts=["a"])
+        self.assertEqual(result, [])
+
+
 if __name__ == "__main__":
     unittest.main()

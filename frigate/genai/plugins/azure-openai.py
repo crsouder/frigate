@@ -72,3 +72,8 @@ class AzureOpenAIClient(OpenAIClient):
     def get_context_size(self) -> int:
         """Azure does not reliably surface per-model context size; use 128K."""
         return 128000
+
+    @property
+    def supports_embeddings(self) -> bool:
+        """Azure OpenAI does not support embeddings."""
+        return False

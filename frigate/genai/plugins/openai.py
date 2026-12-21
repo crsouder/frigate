@@ -3,15 +3,18 @@
 import base64
 import json
 import logging
+import os
 from collections.abc import AsyncGenerator
 from typing import Any
+from urllib.parse import urlparse
 
+import numpy as np
 from httpx import TimeoutException
 from openai import AsyncOpenAI, OpenAI
 
 from frigate.config import GenAIProviderEnum
 from frigate.genai import GenAIClient, register_genai_provider
-from frigate.genai.utils import interleave_images
+from frigate.genai.utils import interleave_images, to_jpeg
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +24,9 @@ logger = logging.getLogger(__name__)
 # (gpt-4o-transcribe, gpt-4o-mini-transcribe, whisper-1) still take the singular
 # form. https://developers.openai.com/api/docs/guides/speech-to-text
 _LANGUAGES_ARRAY_MODEL_PREFIX = "gpt-transcribe"
+
+# Keys that are not valid OpenAI client constructor or chat completion params.
+_NON_CLIENT_OPTIONS = {"context_size", "multimodal_embeddings", "dimensions"}
 
 
 def _stats_from_openai_usage(usage: Any) -> dict[str, Any] | None:
@@ -74,12 +80,11 @@ class OpenAIClient(GenAIClient):
         Subclasses (e.g. Azure) should raise on configuration errors; the
         manager catches construction failures and disables the provider.
         """
-        # Extract context_size from provider_options as it's not a valid OpenAI client parameter
-        # It will be used in get_context_size() instead
+        # Strip provider_options that are not valid OpenAI client constructor params
         provider_opts = {
             k: v
             for k, v in self.genai_config.provider_options.items()
-            if k != "context_size"
+            if k not in _NON_CLIENT_OPTIONS
         }
 
         if self.genai_config.base_url:
@@ -272,6 +277,95 @@ class OpenAIClient(GenAIClient):
         )
         return self.context_size
 
+    @property
+    def supports_embeddings(self) -> bool:
+        """Only enabled when explicitly opted in via provider_options."""
+        enabled = bool(
+            self.genai_config.provider_options.get("multimodal_embeddings", False)
+        )
+        if enabled:
+            logger.debug(
+                "OpenAI multimodal embeddings opt-in is active for model %s",
+                self.genai_config.model,
+            )
+        return enabled
+
+    def embed(
+        self,
+        texts: list[str] | None = None,
+        images: list[bytes] | None = None,
+    ) -> list[np.ndarray]:
+        """Generate embeddings via an OpenAI-compatible /v1/embeddings gateway.
+
+        Encodes images as base64 JPEG data URIs in ``input`` (LiteLLM format).
+        """
+        if self.provider is None:
+            return []
+
+        effective_base_url = (
+            self.genai_config.base_url or os.environ.get("OPENAI_BASE_URL") or ""
+        ).strip()
+        hostname = (urlparse(effective_base_url).hostname or "").lower()
+        if not self.supports_embeddings or not hostname or hostname == "api.openai.com":
+            logger.warning(
+                "OpenAI embeddings require a non-OpenAI base_url (or OPENAI_BASE_URL) "
+                "and provider_options.multimodal_embeddings: true"
+            )
+            return []
+
+        inputs: list[str] = []
+        if texts:
+            inputs.extend(texts)
+        if images:
+            for img in images:
+                jpeg_bytes = to_jpeg(img)
+                if jpeg_bytes is None:
+                    logger.warning("Failed to convert image to JPEG for embedding")
+                    return []
+                b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+                inputs.append(f"data:image/jpeg;base64,{b64}")
+
+        if not inputs:
+            return []
+
+        try:
+            timeout = float(self.timeout)
+        except (ValueError, TypeError):
+            timeout = None
+
+        kwargs: dict[str, Any] = {
+            "model": self.genai_config.model,
+            "input": inputs,
+            "encoding_format": "float",
+            "timeout": timeout,
+        }
+        dimensions = self.genai_config.provider_options.get("dimensions")
+        if dimensions is not None:
+            try:
+                kwargs["dimensions"] = int(dimensions)
+            except ValueError:
+                logger.warning("Invalid dimensions value in provider_options: %s", dimensions)
+
+        try:
+            response = self.provider.embeddings.create(**kwargs)
+        except TimeoutException as e:
+            logger.warning("Embeddings request timed out: %s", e)
+            return []
+        except Exception as e:
+            logger.warning("Embeddings request failed: %s", e)
+            return []
+
+        ordered = sorted(response.data, key=lambda item: item.index)
+        if len(ordered) != len(inputs):
+            logger.error(
+                "Expected %d embeddings from %s, got %d",
+                len(inputs),
+                self.genai_config.model,
+                len(ordered),
+            )
+            return []
+        return [np.array(item.embedding, dtype=np.float32) for item in ordered]
+
     def chat_with_tools(
         self,
         messages: list[dict[str, Any]],
@@ -309,11 +403,10 @@ class OpenAIClient(GenAIClient):
                     request_params["tool_choice"] = openai_tool_choice
 
             if isinstance(self.genai_config.provider_options, dict):
-                excluded_options = {"context_size"}
                 provider_opts = {
                     k: v
                     for k, v in self.genai_config.provider_options.items()
-                    if k not in excluded_options
+                    if k not in _NON_CLIENT_OPTIONS
                 }
                 request_params.update(provider_opts)
 
@@ -433,11 +526,10 @@ class OpenAIClient(GenAIClient):
                     request_params["tool_choice"] = openai_tool_choice
 
             if isinstance(self.genai_config.provider_options, dict):
-                excluded_options = {"context_size"}
                 provider_opts = {
                     k: v
                     for k, v in self.genai_config.provider_options.items()
-                    if k not in excluded_options
+                    if k not in _NON_CLIENT_OPTIONS
                 }
                 request_params.update(provider_opts)
 
